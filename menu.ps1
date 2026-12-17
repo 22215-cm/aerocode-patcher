@@ -838,7 +838,7 @@ function Invoke-PatcherFromEncrypted {
             }
         }
 
-        # 4. Запуск patch.py из временной папки напрямую интерактивно (без буферизации и перенаправления потоков)
+        # 4. Запуск patch.py из временной папки напрямую в текущей консоли (без перехвата потоков)
         $pyExe  = $pyCheck.Info.LaunchExe
         $pyArgs = @($pyCheck.Info.LaunchArgs)
 
@@ -858,8 +858,9 @@ function Invoke-PatcherFromEncrypted {
         if ($pyArgs.Count -gt 0) { $runArgs += $pyArgs }
         $runArgs += "-u"
         $runArgs += $patchPy
+        $argLine = (@($runArgs) | ForEach-Object { Format-NativeArg $_ }) -join ' '
 
-        & $pyExe @runArgs
+        Start-Process -FilePath $pyExe -ArgumentList $argLine -WorkingDirectory $tempRun -NoNewWindow -Wait
         $ranSuccessfully = $true
     } catch {
         Write-Host "[!] Ошибка при запуске патчера: $($_.Exception.Message)" -ForegroundColor Red
