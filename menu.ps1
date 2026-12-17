@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 <#
 .SYNOPSIS
     Загрузчик и меню управления AeroCode Lab 1.5.1 Patcher.
