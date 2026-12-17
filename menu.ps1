@@ -170,36 +170,7 @@ function Get-RemoteVersionInfo {
 function Find-AeroCodeLabQuick {
     $candidates = New-Object System.Collections.Generic.List[string]
 
-    # 1. Реестр Windows (Uninstall)
-    $regRoots = @(
-        "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall",
-        "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall",
-        "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
-    )
-    foreach ($root in $regRoots) {
-        if (Test-Path -LiteralPath $root) {
-            $subKeys = @(Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)
-            foreach ($sk in $subKeys) {
-                $props = Get-ItemProperty -LiteralPath $sk.PSPath -ErrorAction SilentlyContinue
-                if ($null -eq $props) { continue }
-                $dn = if ($props.PSObject.Properties["DisplayName"])     { [string]$props.DisplayName }     else { "" }
-                $il = if ($props.PSObject.Properties["InstallLocation"]) { [string]$props.InstallLocation } else { "" }
-                $di = if ($props.PSObject.Properties["DisplayIcon"])     { [string]$props.DisplayIcon }     else { "" }
-                if (("$($sk.PSChildName) $dn $il $di") -match '(?i)aerocode') {
-                    if ($il) { $candidates.Add($il.Trim().Trim('"')) }
-                    if ($di) {
-                        $iconClean = ($di.Trim().Trim('"') -replace ',\s*-?\d+$', '').Trim().Trim('"')
-                        if ($iconClean) {
-                            $candidates.Add($iconClean)
-                            try { $candidates.Add((Split-Path -Parent $iconClean)) } catch { }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    # 2. Стандартные пути на всех локальных фиксированных дисках
+    # 1. Быстрые стандартные пути на всех локальных фиксированных дисках (< 10 мс)
     $drives = @()
     try {
         $drives = @([System.IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq [System.IO.DriveType]::Fixed -and $_.IsReady } | ForEach-Object { $_.RootDirectory.FullName })
@@ -219,7 +190,7 @@ function Find-AeroCodeLabQuick {
         }
     }
 
-    # 3. Пользовательские пути
+    # 2. Пользовательские пути
     if ($env:LOCALAPPDATA) {
         $candidates.Add((Join-Path $env:LOCALAPPDATA "Programs\AeroCode Lab"))
         $candidates.Add((Join-Path $env:LOCALAPPDATA "Programs\AeroCodeLab"))
@@ -232,6 +203,49 @@ function Find-AeroCodeLabQuick {
     }
 
     foreach ($cand in $candidates) {
+        if ([string]::IsNullOrWhiteSpace($cand)) { continue }
+        $dir = $cand.Trim().Trim('"')
+        $exe = Join-Path $dir "AeroCodeLab.exe"
+        if (Test-Path -LiteralPath $exe -PathType Leaf) {
+            try {
+                return (Resolve-Path -LiteralPath $dir -ErrorAction Stop).ProviderPath
+            } catch {
+                return $dir
+            }
+        }
+    }
+
+    # 3. Реестр Windows (Uninstall) — только если стандартные пути не нашли
+    $regCandidates = New-Object System.Collections.Generic.List[string]
+    $regRoots = @(
+        "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall",
+        "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall",
+        "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
+    )
+    foreach ($root in $regRoots) {
+        if (Test-Path -LiteralPath $root) {
+            $subKeys = @(Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)
+            foreach ($sk in $subKeys) {
+                $props = Get-ItemProperty -LiteralPath $sk.PSPath -ErrorAction SilentlyContinue
+                if ($null -eq $props) { continue }
+                $dn = if ($props.PSObject.Properties["DisplayName"])     { [string]$props.DisplayName }     else { "" }
+                $il = if ($props.PSObject.Properties["InstallLocation"]) { [string]$props.InstallLocation } else { "" }
+                $di = if ($props.PSObject.Properties["DisplayIcon"])     { [string]$props.DisplayIcon }     else { "" }
+                if (("$($sk.PSChildName) $dn $il $di") -match '(?i)aerocode') {
+                    if ($il) { $regCandidates.Add($il.Trim().Trim('"')) }
+                    if ($di) {
+                        $iconClean = ($di.Trim().Trim('"') -replace ',\s*-?\d+$', '').Trim().Trim('"')
+                        if ($iconClean) {
+                            $regCandidates.Add($iconClean)
+                            try { $regCandidates.Add((Split-Path -Parent $iconClean)) } catch { }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    foreach ($cand in $regCandidates) {
         if ([string]::IsNullOrWhiteSpace($cand)) { continue }
         $dir = $cand.Trim().Trim('"')
         if ((Test-Path -LiteralPath $dir -PathType Leaf) -and ([System.IO.Path]::GetFileName($dir) -ieq "AeroCodeLab.exe")) {
@@ -747,6 +761,7 @@ function Invoke-PatcherFromEncrypted {
     $appExePath       = $null
     $prevPyUtf8       = $env:PYTHONUTF8
     $prevPyIo         = $env:PYTHONIOENCODING
+    $prevPyUnbuf      = $env:PYTHONUNBUFFERED
     $pushed           = $false
     $ranSuccessfully  = $false
 
@@ -819,23 +834,25 @@ function Invoke-PatcherFromEncrypted {
             }
         }
 
-        # 4. Запуск patch.py из временной папки через найденный Python 3.14
+        # 4. Запуск patch.py из временной папки напрямую интерактивно (без буферизации и перенаправления потоков)
         $pyExe  = $pyCheck.Info.LaunchExe
         $pyArgs = @($pyCheck.Info.LaunchArgs)
 
         try { & chcp.com 65001 2>$null | Out-Null } catch { }
         $env:PYTHONUTF8       = "1"
         $env:PYTHONIOENCODING = "utf-8"
+        $env:PYTHONUNBUFFERED = "1"
 
         Push-Location -LiteralPath $tempRun
         $pushed = $true
 
-        $displayCmd = if ($pyArgs.Count -gt 0) { "$pyExe $($pyArgs -join ' ')" } else { $pyExe }
+        $displayCmd = if ($pyArgs.Count -gt 0) { "$pyExe $($pyArgs -join ' ') -u" } else { "$pyExe -u" }
         Write-Host "[i] Запуск патчера через $displayCmd..." -ForegroundColor Cyan
         Write-Host ""
 
         $runArgs = @()
         if ($pyArgs.Count -gt 0) { $runArgs += $pyArgs }
+        $runArgs += "-u"
         $runArgs += $patchPy
 
         & $pyExe @runArgs
@@ -849,6 +866,7 @@ function Invoke-PatcherFromEncrypted {
         }
         $env:PYTHONUTF8       = $prevPyUtf8
         $env:PYTHONIOENCODING = $prevPyIo
+        $env:PYTHONUNBUFFERED = $prevPyUnbuf
 
         # Гарантированное удаление временной папки с расшифрованным исходным кодом
         if (Test-Path -LiteralPath $tempRun) {
@@ -1017,6 +1035,139 @@ function New-DesktopShortcut {
     }
 }
 
+function Restore-OriginalAeroCodeLab {
+    param(
+        [string]$AppDir = "",
+        [switch]$NonInteractive
+    )
+
+    Write-Host ""
+    Write-Host "=== Возврат оригинала AeroCode Lab (удаление патча) ===" -ForegroundColor Cyan
+
+    if ([string]::IsNullOrWhiteSpace($AppDir)) {
+        $AppDir = Find-AeroCodeLabQuick
+    }
+
+    if ([string]::IsNullOrWhiteSpace($AppDir)) {
+        if ($NonInteractive) {
+            Write-Host "[!] Папка AeroCode Lab не найдена." -ForegroundColor Red
+            return $false
+        }
+        Write-Host "[!] Папка AeroCode Lab не найдена автоматически." -ForegroundColor Yellow
+        $manual = Read-Host "Введите путь к папке AeroCode Lab (где лежит AeroCodeLab.exe)"
+        if ($null -eq $manual -or [string]::IsNullOrWhiteSpace($manual)) {
+            Write-Host "[i] Отменено." -ForegroundColor Gray
+            return $false
+        }
+        $AppDir = $manual.Trim().Trim('"').Trim("'")
+        if ((Test-Path -LiteralPath $AppDir -PathType Leaf) -and ([System.IO.Path]::GetFileName($AppDir) -ieq "AeroCodeLab.exe")) {
+            $AppDir = Split-Path -Parent $AppDir
+        }
+    }
+
+    $exePath = Join-Path $AppDir "AeroCodeLab.exe"
+    if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+        Write-Host "[!] В папке $AppDir не найден AeroCodeLab.exe." -ForegroundColor Red
+        return $false
+    }
+
+    Write-Host "[i] Папка AeroCode Lab: $AppDir" -ForegroundColor Gray
+
+    # 1. Закрываем AeroCodeLab.exe, если процесс запущен
+    $runningProcs = @(Get-Process -Name "AeroCodeLab" -ErrorAction SilentlyContinue)
+    if ($runningProcs.Count -gt 0) {
+        Write-Host "[!] Обнаружен запущенный процесс AeroCodeLab.exe." -ForegroundColor Yellow
+        $shouldClose = $true
+        if (-not $NonInteractive) {
+            $closeAns = Read-Host "Закрыть AeroCodeLab.exe перед откатом? [Y/n]"
+            if ($null -ne $closeAns -and $closeAns.Trim() -ne "" -and $closeAns.Trim() -notmatch '^(?i)y(es)?|д(а)?$') {
+                $shouldClose = $false
+            }
+        }
+        if ($shouldClose) {
+            foreach ($rp in $runningProcs) {
+                try { Stop-Process -Id $rp.Id -Force -ErrorAction SilentlyContinue } catch { }
+            }
+            Start-Sleep -Milliseconds 600
+            Write-Host "[+] Процесс AeroCodeLab.exe закрыт." -ForegroundColor Green
+        } else {
+            Write-Host "[!] Откат невозможен, пока AeroCodeLab.exe запущен." -ForegroundColor Red
+            return $false
+        }
+    }
+
+    # 2. Восстановление оригинальных файлов из резервных копий (.orig / .bak)
+    $targets = @(
+        "AeroCodeLab.exe",
+        "_internal\drone_sim\protection.cp314-win_amd64.pyd"
+    )
+    $restoredCount = 0
+    $errorCount    = 0
+
+    foreach ($rel in $targets) {
+        $targetFile = Join-Path $AppDir $rel
+        $bakOrig    = "$targetFile.orig"
+        $bakAlt     = "$targetFile.bak"
+        $bakSource  = $null
+
+        if (Test-Path -LiteralPath $bakOrig -PathType Leaf) {
+            $bakSource = $bakOrig
+        } elseif (Test-Path -LiteralPath $bakAlt -PathType Leaf) {
+            $bakSource = $bakAlt
+        }
+
+        if ($bakSource) {
+            try {
+                Copy-Item -LiteralPath $bakSource -Destination $targetFile -Force -ErrorAction Stop
+                Write-Host "[+] Восстановлен оригинал: $rel (из $(Split-Path -Leaf $bakSource))" -ForegroundColor Green
+                $restoredCount++
+            } catch {
+                Write-Host "[!] Не удалось восстановить $rel`: $($_.Exception.Message)" -ForegroundColor Red
+                Write-Host "    Если программа в C:\Program Files — запустите меню от имени администратора." -ForegroundColor Yellow
+                $errorCount++
+            }
+        } else {
+            Write-Host "[i] Резервная копия не найдена для: $rel" -ForegroundColor Gray
+        }
+    }
+
+    # 3. Удаление файлов патча (access_config.json)
+    $patchArtifacts = @(
+        (Join-Path $AppDir "access_config.json"),
+        (Join-Path $AppDir "_internal\access_config.json"),
+        (Join-Path $AppDir "_internal\drone_sim\access_config.json")
+    )
+    if (-not $NonInteractive -and $env:LOCALAPPDATA) {
+        $patchArtifacts += (Join-Path $env:LOCALAPPDATA "AeroCodeLab\access_config.json")
+    }
+
+    $removedCount = 0
+    foreach ($art in $patchArtifacts) {
+        if (Test-Path -LiteralPath $art -PathType Leaf) {
+            try {
+                Remove-Item -LiteralPath $art -Force -ErrorAction Stop
+                Write-Host "[+] Удалён файл патча: $art" -ForegroundColor Green
+                $removedCount++
+            } catch {
+                Write-Host "[!] Не удалось удалить $art`: $($_.Exception.Message)" -ForegroundColor Red
+                $errorCount++
+            }
+        }
+    }
+
+    Write-Host ""
+    if ($errorCount -gt 0) {
+        Write-Host "[!] Откат завершён с ошибками (восстановлено файлов: $restoredCount, удалено файлов патча: $removedCount)." -ForegroundColor Red
+        return $false
+    } elseif ($restoredCount -gt 0 -or $removedCount -gt 0) {
+        Write-Host "[+] Оригинал успешно восстановлен! (восстановлено файлов: $restoredCount, удалено файлов патча: $removedCount)" -ForegroundColor Green
+        return $true
+    } else {
+        Write-Host "[i] Резервные копии (.orig) и файлы патча не найдены — похоже, программа уже в оригинальном состоянии." -ForegroundColor Yellow
+        return $true
+    }
+}
+
 function Show-MenuHeader {
     param([object]$VersionInfo)
 
@@ -1074,6 +1225,7 @@ function Show-MenuHeader {
     Write-Host "  1) Запустить патчер (всё в 1 клик — нужен пароль)"
     Write-Host "  2) Проверить систему и установить Python 3.14"
     Write-Host "  3) Создать ярлык на Рабочем столе"
+    Write-Host "  4) Вернуть оригинал (удалить патч)"
     Write-Host "  0) Выход"
     Write-Host ""
 }
@@ -1085,7 +1237,7 @@ if (-not $env:AEROCODE_MENU_NO_LOOP) {
     while ($true) {
         Show-MenuHeader -VersionInfo $script:CachedVersionInfo
 
-        $rawChoice = Read-Host "Выберите пункт [0-3]"
+        $rawChoice = Read-Host "Выберите пункт [0-4]"
         if ($null -eq $rawChoice) {
             break
         }
@@ -1094,12 +1246,13 @@ if (-not $env:AEROCODE_MENU_NO_LOOP) {
             "1" { Invoke-OneClickPatcher }
             "2" { Check-SystemAndRequirements }
             "3" { [void](New-DesktopShortcut) }
+            "4" { [void](Restore-OriginalAeroCodeLab) }
             "0" {
                 Write-Host "Выход." -ForegroundColor Gray
                 break
             }
             default {
-                Write-Host "[!] Неверный выбор. Введите 0, 1, 2 или 3." -ForegroundColor Yellow
+                Write-Host "[!] Неверный выбор. Введите 0, 1, 2, 3 или 4." -ForegroundColor Yellow
             }
         }
         if ($choice -eq "0") { break }
