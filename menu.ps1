@@ -2,16 +2,17 @@
 <#
 .SYNOPSIS
     Загрузчик и меню управления AeroCode Lab 1.5.1 Patcher.
-    Загружается на GitHub вместе с app.enc.
+    Загружается на GitHub вместе с app.enc и version.txt.
 #>
 
 $ErrorActionPreference = "Continue"
 
 # ===================== НАСТРОЙКИ =====================
-$GitHubUser = "22215-cm"
-$GitHubRepo = "aerocode-patcher"
-$Branch     = "main"
-$WorkDir    = Join-Path $env:USERPROFILE "AeroCodeLab-Patcher"
+$GitHubUser   = "22215-cm"
+$GitHubRepo   = "aerocode-patcher"
+$Branch       = "main"
+$LocalVersion = "1.2.0"
+$WorkDir      = Join-Path $env:USERPROFILE "AeroCodeLab-Patcher"
 # =====================================================
 
 # Включаем TLS 1.2 (обязательно для PowerShell 5.1 при работе с GitHub / python.org)
@@ -79,11 +80,174 @@ function Download-File {
     )
     $wc = New-Object System.Net.WebClient
     try {
-        $wc.Headers.Add("User-Agent", "AeroCodeLab-Patcher-Loader/1.0")
+        $wc.Headers.Add("User-Agent", "AeroCodeLab-Patcher-Loader/1.2")
         $wc.DownloadFile($Url, $Destination)
     } finally {
         try { $wc.Dispose() } catch { }
     }
+}
+
+function Get-EffectiveLocalVersion {
+    $verFile = Join-Path $WorkDir "version.txt"
+    if (Test-Path -LiteralPath $verFile -PathType Leaf) {
+        try {
+            $lines = @([System.IO.File]::ReadAllLines($verFile, [System.Text.Encoding]::UTF8) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            if ($lines.Count -gt 0) {
+                return $lines[0].Trim()
+            }
+        } catch { }
+    }
+    return $LocalVersion
+}
+
+function Compare-VersionStrings {
+    param(
+        [string]$RemoteVer,
+        [string]$CurrentVer
+    )
+    if ([string]::IsNullOrWhiteSpace($RemoteVer) -or [string]::IsNullOrWhiteSpace($CurrentVer)) {
+        return $false
+    }
+    try {
+        $rv = [version]($RemoteVer.Trim() -replace '^v', '')
+        $cv = [version]($CurrentVer.Trim() -replace '^v', '')
+        return ($rv -gt $cv)
+    } catch {
+        return ($RemoteVer.Trim() -ne $CurrentVer.Trim())
+    }
+}
+
+function Get-RemoteVersionInfo {
+    param([int]$TimeoutMs = 3000)
+
+    $currentVer = Get-EffectiveLocalVersion
+    $result = [PSCustomObject]@{
+        Checked        = $false
+        LocalVersion   = $currentVer
+        RemoteVersion  = $null
+        UpdateAvailable = $false
+        Changelog      = @()
+    }
+
+    $resp   = $null
+    $stream = $null
+    $reader = $null
+    try {
+        $url = "$BaseRawUrl/version.txt?t=$([DateTime]::UtcNow.Ticks)"
+        $req = [System.Net.HttpWebRequest]::Create($url)
+        $req.Method           = "GET"
+        $req.UserAgent        = "AeroCodeLab-Patcher-Loader/1.2"
+        $req.Timeout          = $TimeoutMs
+        $req.ReadWriteTimeout = $TimeoutMs
+
+        $resp   = $req.GetResponse()
+        $stream = $resp.GetResponseStream()
+        $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
+        $text   = $reader.ReadToEnd()
+
+        if (-not [string]::IsNullOrWhiteSpace($text)) {
+            $lines = @($text -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
+            if ($lines.Count -gt 0) {
+                $remoteVer = $lines[0].TrimStart([char]0xFEFF)
+                $changes   = if ($lines.Count -gt 1) { @($lines[1..($lines.Count - 1)]) } else { @() }
+                $result.Checked         = $true
+                $result.RemoteVersion   = $remoteVer
+                $result.Changelog       = $changes
+                $result.UpdateAvailable = Compare-VersionStrings -RemoteVer $remoteVer -CurrentVer $currentVer
+            }
+        }
+    } catch {
+        # Тихий фоллбэк: не тормозим меню при отсутствии сети или version.txt
+    } finally {
+        if ($null -ne $reader) { try { $reader.Dispose() } catch { } }
+        if ($null -ne $stream) { try { $stream.Dispose() } catch { } }
+        if ($null -ne $resp)   { try { $resp.Close() }     catch { } }
+    }
+
+    return $result
+}
+
+function Find-AeroCodeLabQuick {
+    $candidates = New-Object System.Collections.Generic.List[string]
+
+    # 1. Реестр Windows (Uninstall)
+    $regRoots = @(
+        "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall",
+        "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall",
+        "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
+    )
+    foreach ($root in $regRoots) {
+        if (Test-Path -LiteralPath $root) {
+            $subKeys = @(Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)
+            foreach ($sk in $subKeys) {
+                $props = Get-ItemProperty -LiteralPath $sk.PSPath -ErrorAction SilentlyContinue
+                if ($null -eq $props) { continue }
+                $dn = if ($props.PSObject.Properties["DisplayName"])     { [string]$props.DisplayName }     else { "" }
+                $il = if ($props.PSObject.Properties["InstallLocation"]) { [string]$props.InstallLocation } else { "" }
+                $di = if ($props.PSObject.Properties["DisplayIcon"])     { [string]$props.DisplayIcon }     else { "" }
+                if (("$($sk.PSChildName) $dn $il $di") -match '(?i)aerocode') {
+                    if ($il) { $candidates.Add($il.Trim().Trim('"')) }
+                    if ($di) {
+                        $iconClean = ($di.Trim().Trim('"') -replace ',\s*-?\d+$', '').Trim().Trim('"')
+                        if ($iconClean) {
+                            $candidates.Add($iconClean)
+                            try { $candidates.Add((Split-Path -Parent $iconClean)) } catch { }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    # 2. Стандартные пути на всех локальных фиксированных дисках
+    $drives = @()
+    try {
+        $drives = @([System.IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq [System.IO.DriveType]::Fixed -and $_.IsReady } | ForEach-Object { $_.RootDirectory.FullName })
+    } catch { }
+    if ($drives.Count -eq 0) { $drives = @("C:\") }
+
+    foreach ($drv in $drives) {
+        foreach ($rel in @(
+            "AeroCode Lab",
+            "AeroCodeLab",
+            "Program Files\AeroCode Lab",
+            "Program Files\AeroCodeLab",
+            "Program Files (x86)\AeroCode Lab",
+            "Program Files (x86)\AeroCodeLab"
+        )) {
+            $candidates.Add((Join-Path $drv $rel))
+        }
+    }
+
+    # 3. Пользовательские пути
+    if ($env:LOCALAPPDATA) {
+        $candidates.Add((Join-Path $env:LOCALAPPDATA "Programs\AeroCode Lab"))
+        $candidates.Add((Join-Path $env:LOCALAPPDATA "Programs\AeroCodeLab"))
+        $candidates.Add((Join-Path $env:LOCALAPPDATA "AeroCode Lab"))
+        $candidates.Add((Join-Path $env:LOCALAPPDATA "AeroCodeLab"))
+    }
+    if ($env:USERPROFILE) {
+        $candidates.Add((Join-Path $env:USERPROFILE "Desktop\AeroCode Lab"))
+        $candidates.Add((Join-Path $env:USERPROFILE "Desktop\AeroCodeLab"))
+    }
+
+    foreach ($cand in $candidates) {
+        if ([string]::IsNullOrWhiteSpace($cand)) { continue }
+        $dir = $cand.Trim().Trim('"')
+        if ((Test-Path -LiteralPath $dir -PathType Leaf) -and ([System.IO.Path]::GetFileName($dir) -ieq "AeroCodeLab.exe")) {
+            $dir = Split-Path -Parent $dir
+        }
+        $exe = Join-Path $dir "AeroCodeLab.exe"
+        if (Test-Path -LiteralPath $exe -PathType Leaf) {
+            try {
+                return (Resolve-Path -LiteralPath $dir -ErrorAction Stop).ProviderPath
+            } catch {
+                return $dir
+            }
+        }
+    }
+
+    return $null
 }
 
 function Format-NativeArg {
@@ -355,7 +519,7 @@ function Get-LatestPython314InstallerUrl {
     $fallbackUrl = "https://www.python.org/ftp/python/3.14.0/python-3.14.0-amd64.exe"
     $wc = New-Object System.Net.WebClient
     try {
-        $wc.Headers.Add("User-Agent", "AeroCodeLab-Patcher-Loader/1.0")
+        $wc.Headers.Add("User-Agent", "AeroCodeLab-Patcher-Loader/1.2")
         $html = $wc.DownloadString("https://www.python.org/ftp/python/")
         $regexMatches = [regex]::Matches($html, 'href="3\.14\.(\d+)/"')
         if ($regexMatches.Count -gt 0) {
@@ -437,73 +601,6 @@ function Install-Python314 {
         if (Test-Path -LiteralPath $installerPath) {
             Remove-Item -LiteralPath $installerPath -Force -ErrorAction SilentlyContinue
         }
-    }
-}
-
-function Check-SystemAndRequirements {
-    Write-Host ""
-    Write-Host "=== Проверка системы и требований ===" -ForegroundColor Cyan
-
-    # 1. Проверка Python 3.14 (64-bit) — обязательное требование patch.py (marshal-формат хука)
-    $pyCheck = Find-Python314
-    if ($pyCheck.Found) {
-        Write-Host "[+] Python 3.14 найден: $($pyCheck.Info.Version) ($($pyCheck.Info.Bits)-bit) -> $($pyCheck.Info.RealPath)" -ForegroundColor Green
-    } else {
-        if ($null -ne $pyCheck.Other) {
-            Write-Host "[!] Найден Python $($pyCheck.Other.Version) ($($pyCheck.Other.Bits)-bit), но для patch.py нужен именно Python 3.14.x (64-bit)." -ForegroundColor Yellow
-            Write-Host "    (Формат marshal-хука должен совпадать со встроенным Python 3.14 в AeroCodeLab.exe.)" -ForegroundColor Gray
-        } else {
-            Write-Host "[!] Python 3.14 (64-bit) не найден." -ForegroundColor Yellow
-        }
-
-        $installed = Install-Python314
-        if (-not $installed) {
-            return
-        }
-        $pyCheck = Find-Python314
-    }
-
-    # 2. Проверка requirements.txt (если присутствует в $WorkDir)
-    $reqFile = Join-Path $WorkDir "requirements.txt"
-    if (Test-Path -LiteralPath $reqFile -PathType Leaf) {
-        $reqLines = @(Get-Content -LiteralPath $reqFile -ErrorAction SilentlyContinue | Where-Object { $_ -and $_.Trim() -ne "" -and -not $_.Trim().StartsWith("#") })
-        if ($reqLines.Count -gt 0 -and $pyCheck.Found) {
-            Write-Host "[i] Найден requirements.txt — проверяю и доустанавливаю зависимости через pip..." -ForegroundColor Cyan
-            $pipArgs = @()
-            if (@($pyCheck.Info.LaunchArgs).Count -gt 0) { $pipArgs += @($pyCheck.Info.LaunchArgs) }
-            $pipArgs += @("-m", "pip", "install", "--quiet", "--disable-pip-version-check", "-r", $reqFile)
-            & $pyCheck.Info.LaunchExe @pipArgs
-            if ($LASTEXITCODE -eq 0) {
-                Write-Host "[+] Зависимости из requirements.txt готовы." -ForegroundColor Green
-            } else {
-                Write-Host "[!] pip завершился с ошибкой (код $LASTEXITCODE)." -ForegroundColor Red
-            }
-        } else {
-            Write-Host "[+] Сторонние Python-библиотеки не требуются." -ForegroundColor Green
-        }
-    } else {
-        Write-Host "[+] Сторонние Python-библиотеки не требуются (patch.py использует только стандартную библиотеку)." -ForegroundColor Green
-    }
-
-    # 3. Дополнительные требования из patch.py / README.md
-    $running = @(Get-Process -Name "AeroCodeLab" -ErrorAction SilentlyContinue)
-    if ($running.Count -gt 0) {
-        Write-Host "[!] Обнаружен запущенный процесс AeroCodeLab.exe — закройте его перед запуском патчера." -ForegroundColor Yellow
-    } else {
-        Write-Host "[+] Процесс AeroCodeLab.exe не запущен." -ForegroundColor Green
-    }
-
-    if (Test-IsAdmin) {
-        Write-Host "[+] Права администратора: есть." -ForegroundColor Green
-    } else {
-        Write-Host "[i] Права администратора: нет (если AeroCode Lab установлен в C:\Program Files, запустите PowerShell от имени администратора)." -ForegroundColor Yellow
-    }
-
-    $patchPy = Join-Path $WorkDir "patch.py"
-    if (Test-Path -LiteralPath $patchPy -PathType Leaf) {
-        Write-Host "[+] Файлы программы установлены в: $WorkDir" -ForegroundColor Green
-    } else {
-        Write-Host "[i] Файлы программы ещё не скачаны. Выберите пункт 1 в меню." -ForegroundColor Yellow
     }
 }
 
@@ -612,7 +709,6 @@ function Expand-EncryptedApp {
         try { $archive.Dispose() } catch { }
         $archive = $null
 
-        Write-Host "[+] Программа успешно распакована в: $DestinationDir" -ForegroundColor Green
         return $true
     } catch {
         Write-Host "[!] Ошибка при расшифровке или распаковке: $($_.Exception.Message)" -ForegroundColor Red
@@ -637,9 +733,160 @@ function Expand-EncryptedApp {
     }
 }
 
-function Download-AndDecrypt {
+function Invoke-PatcherFromEncrypted {
+    param(
+        [Parameter(Mandatory)][string]$EncPath,
+        [Parameter(Mandatory)][string]$Password,
+        [switch]$DryRun
+    )
+
+    $stamp   = [Guid]::NewGuid().ToString("N")
+    $tempRun = Join-Path ([IO.Path]::GetTempPath()) "acl_run_$stamp"
+
+    $wasClosed        = $false
+    $appExePath       = $null
+    $prevPyUtf8       = $env:PYTHONUTF8
+    $prevPyIo         = $env:PYTHONIOENCODING
+    $pushed           = $false
+    $ranSuccessfully  = $false
+
+    try {
+        # 1. Расшифровка во временную папку %TEMP%\acl_run_<guid>
+        $ok = Expand-EncryptedApp -EncPath $EncPath -Password $Password -DestinationDir $tempRun
+        if (-not $ok) {
+            return $false
+        }
+
+        $patchPy = Join-Path $tempRun "patch.py"
+        if (-not (Test-Path -LiteralPath $patchPy -PathType Leaf)) {
+            Write-Host "[!] В архиве не найден patch.py." -ForegroundColor Red
+            return $false
+        }
+
+        # 2. Проверка Python 3.14 (64-bit) — при отсутствии автоматическая установка
+        $pyCheck = Find-Python314
+        if (-not $pyCheck.Found) {
+            Write-Host "[!] Python 3.14 (64-bit) не найден — начинаю автоматическую установку..." -ForegroundColor Yellow
+            $installed = Install-Python314
+            if (-not $installed) {
+                return $false
+            }
+            $pyCheck = Find-Python314
+            if (-not $pyCheck.Found) {
+                Write-Host "[!] Не удалось обнаружить Python 3.14 после установки." -ForegroundColor Red
+                return $false
+            }
+        }
+
+        # Проверка requirements.txt внутри временной папки (если присутствует)
+        $reqFile = Join-Path $tempRun "requirements.txt"
+        if (-not $DryRun -and (Test-Path -LiteralPath $reqFile -PathType Leaf)) {
+            $reqLines = @(Get-Content -LiteralPath $reqFile -ErrorAction SilentlyContinue | Where-Object { $_ -and $_.Trim() -ne "" -and -not $_.Trim().StartsWith("#") })
+            if ($reqLines.Count -gt 0) {
+                Write-Host "[i] Устанавливаю зависимости из requirements.txt..." -ForegroundColor Cyan
+                $pipArgs = @()
+                if (@($pyCheck.Info.LaunchArgs).Count -gt 0) { $pipArgs += @($pyCheck.Info.LaunchArgs) }
+                $pipArgs += @("-m", "pip", "install", "--quiet", "--disable-pip-version-check", "-r", $reqFile)
+                & $pyCheck.Info.LaunchExe @pipArgs
+            }
+        }
+
+        if ($DryRun) {
+            $ranSuccessfully = $true
+            return $true
+        }
+
+        # 3. Проверка запущенного процесса AeroCodeLab.exe
+        $runningProcs = @(Get-Process -Name "AeroCodeLab" -ErrorAction SilentlyContinue)
+        if ($runningProcs.Count -gt 0) {
+            foreach ($rp in $runningProcs) {
+                try {
+                    if ($rp.Path -and (Test-Path -LiteralPath $rp.Path -PathType Leaf)) {
+                        $appExePath = $rp.Path
+                        break
+                    }
+                } catch { }
+            }
+            Write-Host "[!] Обнаружен запущенный процесс AeroCodeLab.exe." -ForegroundColor Yellow
+            $closeAns = Read-Host "Закрыть AeroCodeLab.exe перед запуском? [Y/n]"
+            if ($null -eq $closeAns -or $closeAns.Trim() -eq "" -or $closeAns.Trim() -match '^(?i)y(es)?|д(а)?$') {
+                foreach ($rp in $runningProcs) {
+                    try { Stop-Process -Id $rp.Id -Force -ErrorAction SilentlyContinue } catch { }
+                }
+                Start-Sleep -Milliseconds 600
+                $wasClosed = $true
+                Write-Host "[+] Процесс AeroCodeLab.exe закрыт." -ForegroundColor Green
+            }
+        }
+
+        # 4. Запуск patch.py из временной папки через найденный Python 3.14
+        $pyExe  = $pyCheck.Info.LaunchExe
+        $pyArgs = @($pyCheck.Info.LaunchArgs)
+
+        try { & chcp.com 65001 2>$null | Out-Null } catch { }
+        $env:PYTHONUTF8       = "1"
+        $env:PYTHONIOENCODING = "utf-8"
+
+        Push-Location -LiteralPath $tempRun
+        $pushed = $true
+
+        $displayCmd = if ($pyArgs.Count -gt 0) { "$pyExe $($pyArgs -join ' ')" } else { $pyExe }
+        Write-Host "[i] Запуск патчера через $displayCmd..." -ForegroundColor Cyan
+        Write-Host ""
+
+        $runArgs = @()
+        if ($pyArgs.Count -gt 0) { $runArgs += $pyArgs }
+        $runArgs += $patchPy
+
+        & $pyExe @runArgs
+        $ranSuccessfully = $true
+    } catch {
+        Write-Host "[!] Ошибка при запуске патчера: $($_.Exception.Message)" -ForegroundColor Red
+        return $false
+    } finally {
+        if ($pushed) {
+            try { Pop-Location } catch { }
+        }
+        $env:PYTHONUTF8       = $prevPyUtf8
+        $env:PYTHONIOENCODING = $prevPyIo
+
+        # Гарантированное удаление временной папки с расшифрованным исходным кодом
+        if (Test-Path -LiteralPath $tempRun) {
+            Remove-Item -LiteralPath $tempRun -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    # 5. Предложение запустить AeroCodeLab.exe после завершения
+    if ($ranSuccessfully -and -not $DryRun) {
+        if (-not $appExePath) {
+            $foundDir = Find-AeroCodeLabQuick
+            if ($foundDir) {
+                $candExe = Join-Path $foundDir "AeroCodeLab.exe"
+                if (Test-Path -LiteralPath $candExe -PathType Leaf) {
+                    $appExePath = $candExe
+                }
+            }
+        }
+        if ($appExePath -and (Test-Path -LiteralPath $appExePath -PathType Leaf)) {
+            Write-Host ""
+            $launchAns = Read-Host "Запустить AeroCodeLab.exe? [Y/n]"
+            if ($null -eq $launchAns -or $launchAns.Trim() -eq "" -or $launchAns.Trim() -match '^(?i)y(es)?|д(а)?$') {
+                try {
+                    Start-Process -FilePath $appExePath -WorkingDirectory (Split-Path -Parent $appExePath) | Out-Null
+                    Write-Host "[+] AeroCodeLab.exe запущен." -ForegroundColor Green
+                } catch {
+                    Write-Host "[!] Не удалось запустить AeroCodeLab.exe: $($_.Exception.Message)" -ForegroundColor Red
+                }
+            }
+        }
+    }
+
+    return $ranSuccessfully
+}
+
+function Invoke-OneClickPatcher {
     Write-Host ""
-    Write-Host "=== Скачивание и расшифровка программы ===" -ForegroundColor Cyan
+    Write-Host "=== Запуск патчера (всё в 1 клик) ===" -ForegroundColor Cyan
 
     if ([string]::IsNullOrWhiteSpace($GitHubUser) -or [string]::IsNullOrWhiteSpace($GitHubRepo)) {
         Write-Host "[!] В скрипте menu.ps1 не настроены `$GitHubUser и `$GitHubRepo." -ForegroundColor Red
@@ -649,7 +896,7 @@ function Download-AndDecrypt {
     $secPass  = Read-Host "Введите пароль" -AsSecureString
     $password = $null
     $stamp    = [Guid]::NewGuid().ToString("N")
-    $tempEnc  = Join-Path ([IO.Path]::GetTempPath()) "aerocode_app_$stamp.enc"
+    $tempEnc  = Join-Path ([IO.Path]::GetTempPath()) "acl_app_$stamp.enc"
 
     try {
         $password = ConvertFrom-SecureStringToPlainText -SecureString $secPass
@@ -668,10 +915,7 @@ function Download-AndDecrypt {
             return
         }
 
-        $ok = Expand-EncryptedApp -EncPath $tempEnc -Password $password -DestinationDir $WorkDir
-        if ($ok) {
-            Check-SystemAndRequirements
-        }
+        [void](Invoke-PatcherFromEncrypted -EncPath $tempEnc -Password $password)
     } finally {
         if (Test-Path -LiteralPath $tempEnc) {
             Remove-Item -LiteralPath $tempEnc -Force -ErrorAction SilentlyContinue
@@ -680,79 +924,166 @@ function Download-AndDecrypt {
     }
 }
 
-function Start-Patcher {
+function Check-SystemAndRequirements {
     Write-Host ""
-    $patchPy = Join-Path $WorkDir "patch.py"
-    if (-not (Test-Path -LiteralPath $patchPy -PathType Leaf)) {
-        Write-Host "[!] Файл patch.py не найден в $WorkDir." -ForegroundColor Red
-        Write-Host "    Сначала выполните пункт 1 (Скачать / обновить программу)." -ForegroundColor Yellow
-        return
-    }
+    Write-Host "=== Проверка системы и установка Python 3.14 ===" -ForegroundColor Cyan
 
-    $running = @(Get-Process -Name "AeroCodeLab" -ErrorAction SilentlyContinue)
-    if ($running.Count -gt 0) {
-        Write-Host "[!] AeroCodeLab.exe сейчас запущен. Закройте его перед патчингом." -ForegroundColor Yellow
-        $ans = Read-Host "Продолжить всё равно? (y/N)"
-        if ($null -eq $ans -or $ans.Trim() -notmatch '^(?i)y(es)?$') {
+    # 1. Проверка Python 3.14 (64-bit)
+    $pyCheck = Find-Python314
+    if ($pyCheck.Found) {
+        Write-Host "[+] Python 3.14 найден: $($pyCheck.Info.Version) ($($pyCheck.Info.Bits)-bit) -> $($pyCheck.Info.RealPath)" -ForegroundColor Green
+    } else {
+        if ($null -ne $pyCheck.Other) {
+            Write-Host "[!] Найден Python $($pyCheck.Other.Version) ($($pyCheck.Other.Bits)-bit), но для patch.py нужен именно Python 3.14.x (64-bit)." -ForegroundColor Yellow
+            Write-Host "    (Формат marshal-хука должен совпадать со встроенным Python 3.14 в AeroCodeLab.exe.)" -ForegroundColor Gray
+        } else {
+            Write-Host "[!] Python 3.14 (64-bit) не найден." -ForegroundColor Yellow
+        }
+
+        $installed = Install-Python314
+        if (-not $installed) {
             return
         }
     }
 
-    $pyCheck = Find-Python314
-    if (-not $pyCheck.Found) {
-        Write-Host "[!] Не найден Python 3.14 (64-bit). Сначала выполните пункт 2 (Проверить систему и установить требования)." -ForegroundColor Red
-        return
+    # 2. Проверка AeroCode Lab
+    $appDir = Find-AeroCodeLabQuick
+    if ($appDir) {
+        Write-Host "[+] AeroCode Lab найден: $appDir" -ForegroundColor Green
+    } else {
+        Write-Host "[i] AeroCode Lab не найден в стандартных папках (патчер выполнит расширенный поиск при запуске)." -ForegroundColor Yellow
     }
 
-    $pyExe  = $pyCheck.Info.LaunchExe
-    $pyArgs = @($pyCheck.Info.LaunchArgs)
+    $running = @(Get-Process -Name "AeroCodeLab" -ErrorAction SilentlyContinue)
+    if ($running.Count -gt 0) {
+        Write-Host "[!] Процесс AeroCodeLab.exe сейчас запущен (будет предложено закрыть его при запуске патчера)." -ForegroundColor Yellow
+    } else {
+        Write-Host "[+] Процесс AeroCodeLab.exe не запущен." -ForegroundColor Green
+    }
 
-    $prevPyUtf8 = $env:PYTHONUTF8
-    $prevPyIo   = $env:PYTHONIOENCODING
-    $pushed     = $false
+    if (Test-IsAdmin) {
+        Write-Host "[+] Права администратора: есть." -ForegroundColor Green
+    } else {
+        Write-Host "[i] Права администратора: нет (если AeroCode Lab установлен в C:\Program Files, используйте ярлык с правами администратора)." -ForegroundColor Yellow
+    }
+}
 
+function New-DesktopShortcut {
+    param([string]$ShortcutPath = "")
+
+    Write-Host ""
+    Write-Host "=== Создание ярлыка на Рабочем столе ===" -ForegroundColor Cyan
+
+    if ([string]::IsNullOrWhiteSpace($ShortcutPath)) {
+        $desktopDir   = [Environment]::GetFolderPath("Desktop")
+        $ShortcutPath = Join-Path $desktopDir "AeroCode Patcher.lnk"
+    }
+
+    $wsh = $null
+    $sc  = $null
     try {
-        try { & chcp.com 65001 2>$null | Out-Null } catch { }
-        $env:PYTHONUTF8       = "1"
-        $env:PYTHONIOENCODING = "utf-8"
-
-        Push-Location -LiteralPath $WorkDir
-        $pushed = $true
-
-        $displayCmd = if ($pyArgs.Count -gt 0) { "$pyExe $($pyArgs -join ' ')" } else { $pyExe }
-        Write-Host "[i] Запуск patch.py через $displayCmd..." -ForegroundColor Cyan
-        Write-Host ""
-
-        $runArgs = @()
-        if ($pyArgs.Count -gt 0) { $runArgs += $pyArgs }
-        $runArgs += $patchPy
-
-        & $pyExe @runArgs
-    } catch {
-        Write-Host "[!] Ошибка при запуске patch.py: $($_.Exception.Message)" -ForegroundColor Red
-    } finally {
-        if ($pushed) {
-            try { Pop-Location } catch { }
+        $parentDir = Split-Path -Parent $ShortcutPath
+        if ($parentDir -and -not (Test-Path -LiteralPath $parentDir)) {
+            New-Item -ItemType Directory -Path $parentDir -Force -ErrorAction Stop | Out-Null
         }
-        $env:PYTHONUTF8       = $prevPyUtf8
-        $env:PYTHONIOENCODING = $prevPyIo
+
+        $psExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+        $menuUrl = "$BaseRawUrl/menu.ps1"
+
+        $wsh = New-Object -ComObject WScript.Shell
+        $sc  = $wsh.CreateShortcut($ShortcutPath)
+        $sc.TargetPath       = $psExe
+        $sc.Arguments        = "-ExecutionPolicy Bypass -Command `"irm $menuUrl | iex`""
+        $sc.WorkingDirectory = $env:USERPROFILE
+        $sc.Description      = "AeroCode Lab 1.5.1 Patcher"
+        $sc.IconLocation     = "$psExe,0"
+        $sc.Save()
+
+        # Устанавливаем флаг RunAsAdministrator (бит 0x20 в байте по смещению 0x15 заголовка .lnk)
+        $bytes = [System.IO.File]::ReadAllBytes($ShortcutPath)
+        if ($bytes.Length -gt 0x15) {
+            $bytes[0x15] = $bytes[0x15] -bor 0x20
+            [System.IO.File]::WriteAllBytes($ShortcutPath, $bytes)
+        }
+
+        Write-Host "[+] Ярлык создан (с запуском от имени администратора): $ShortcutPath" -ForegroundColor Green
+        return $true
+    } catch {
+        Write-Host "[!] Не удалось создать ярлык: $($_.Exception.Message)" -ForegroundColor Red
+        return $false
+    } finally {
+        if ($null -ne $sc)  { try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($sc) }  catch { } }
+        if ($null -ne $wsh) { try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($wsh) } catch { } }
     }
+}
+
+function Show-MenuHeader {
+    param([object]$VersionInfo)
+
+    $pyCheck = Find-Python314
+    $appDir  = Find-AeroCodeLabQuick
+    $isAdmin = Test-IsAdmin
+
+    Write-Host ""
+    Write-Host "==========================================================" -ForegroundColor DarkCyan
+    Write-Host "            AeroCode Lab 1.5.1 Patcher Menu               " -ForegroundColor Cyan
+    Write-Host "==========================================================" -ForegroundColor DarkCyan
+
+    # Версия и обновления
+    if ($null -ne $VersionInfo -and $VersionInfo.Checked) {
+        if ($VersionInfo.UpdateAvailable) {
+            Write-Host "  Версия:       v$($VersionInfo.LocalVersion) -> " -NoNewline -ForegroundColor Gray
+            Write-Host "[Доступна новая: v$($VersionInfo.RemoteVersion)]" -ForegroundColor Yellow
+            foreach ($cl in @($VersionInfo.Changelog)) {
+                Write-Host "                $cl" -ForegroundColor DarkYellow
+            }
+        } else {
+            Write-Host "  Версия:       " -NoNewline -ForegroundColor Gray
+            Write-Host "v$($VersionInfo.RemoteVersion) [Актуальна]" -ForegroundColor Green
+        }
+    } else {
+        $curVer = if ($null -ne $VersionInfo) { $VersionInfo.LocalVersion } else { $LocalVersion }
+        Write-Host "  Версия:       v$curVer (GitHub недоступен)" -ForegroundColor Gray
+    }
+
+    # Python 3.14
+    Write-Host "  Python 3.14:  " -NoNewline -ForegroundColor Gray
+    if ($pyCheck.Found) {
+        Write-Host "[OK] ($($pyCheck.Info.Version), $($pyCheck.Info.Bits)-bit)" -ForegroundColor Green
+    } else {
+        Write-Host "[Не установлен]" -ForegroundColor Yellow
+    }
+
+    # AeroCode Lab
+    Write-Host "  AeroCode Lab: " -NoNewline -ForegroundColor Gray
+    if ($appDir) {
+        Write-Host "[Найдена: $appDir]" -ForegroundColor Green
+    } else {
+        Write-Host "[Не найдена]" -ForegroundColor Yellow
+    }
+
+    # Права администратора
+    Write-Host "  Права админа: " -NoNewline -ForegroundColor Gray
+    if ($isAdmin) {
+        Write-Host "[Да]" -ForegroundColor Green
+    } else {
+        Write-Host "[Нет]" -ForegroundColor Yellow
+    }
+
+    Write-Host "----------------------------------------------------------" -ForegroundColor DarkCyan
+    Write-Host "  1) Запустить патчер (всё в 1 клик — нужен пароль)"
+    Write-Host "  2) Проверить систему и установить Python 3.14"
+    Write-Host "  3) Создать ярлык на Рабочем столе"
+    Write-Host "  0) Выход"
+    Write-Host ""
 }
 
 # ===================== ГЛАВНОЕ МЕНЮ =====================
 if (-not $env:AEROCODE_MENU_NO_LOOP) {
+    $script:CachedVersionInfo = Get-RemoteVersionInfo -TimeoutMs 3000
+
     while ($true) {
-        Write-Host ""
-        Write-Host "==============================================" -ForegroundColor DarkCyan
-        Write-Host "       AeroCode Lab 1.5.1 Patcher Menu        " -ForegroundColor Cyan
-        Write-Host "==============================================" -ForegroundColor DarkCyan
-        Write-Host "  Папка установки: $WorkDir" -ForegroundColor Gray
-        Write-Host ""
-        Write-Host "  1) Скачать / обновить программу"
-        Write-Host "  2) Проверить систему и установить требования"
-        Write-Host "  3) Запустить программу"
-        Write-Host "  0) Выход"
-        Write-Host ""
+        Show-MenuHeader -VersionInfo $script:CachedVersionInfo
 
         $rawChoice = Read-Host "Выберите пункт [0-3]"
         if ($null -eq $rawChoice) {
@@ -760,9 +1091,9 @@ if (-not $env:AEROCODE_MENU_NO_LOOP) {
         }
         $choice = $rawChoice.Trim()
         switch ($choice) {
-            "1" { Download-AndDecrypt }
+            "1" { Invoke-OneClickPatcher }
             "2" { Check-SystemAndRequirements }
-            "3" { Start-Patcher }
+            "3" { [void](New-DesktopShortcut) }
             "0" {
                 Write-Host "Выход." -ForegroundColor Gray
                 break
