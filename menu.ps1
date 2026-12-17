@@ -773,13 +773,15 @@ function Invoke-PatcherFromEncrypted {
         # 1. Расшифровка во временную папку %TEMP%\acl_run_<guid>
         $ok = Expand-EncryptedApp -EncPath $EncPath -Password $Password -DestinationDir $tempRun
         if (-not $ok) {
-            return $false
+            if ($DryRun) { return $false }
+            return
         }
 
         $patchPy = Join-Path $tempRun "patch.py"
         if (-not (Test-Path -LiteralPath $patchPy -PathType Leaf)) {
             Write-Host "[!] В архиве не найден patch.py." -ForegroundColor Red
-            return $false
+            if ($DryRun) { return $false }
+            return
         }
 
         # 2. Проверка Python 3.14 (64-bit) — при отсутствии автоматическая установка
@@ -788,12 +790,14 @@ function Invoke-PatcherFromEncrypted {
             Write-Host "[!] Python 3.14 (64-bit) не найден — начинаю автоматическую установку..." -ForegroundColor Yellow
             $installed = Install-Python314
             if (-not $installed) {
-                return $false
+                if ($DryRun) { return $false }
+                return
             }
             $pyCheck = Find-Python314
             if (-not $pyCheck.Found) {
                 Write-Host "[!] Не удалось обнаружить Python 3.14 после установки." -ForegroundColor Red
-                return $false
+                if ($DryRun) { return $false }
+                return
             }
         }
 
@@ -838,11 +842,10 @@ function Invoke-PatcherFromEncrypted {
             }
         }
 
-        # 4. Запуск patch.py из временной папки напрямую в текущей консоли (без перехвата потоков)
+        # 4. Запуск patch.py из временной папки напрямую в текущей консоли (без [void], без перехвата потоков)
         $pyExe  = $pyCheck.Info.LaunchExe
         $pyArgs = @($pyCheck.Info.LaunchArgs)
 
-        try { & chcp.com 65001 2>$null | Out-Null } catch { }
         $env:PYTHONUTF8       = "1"
         $env:PYTHONIOENCODING = "utf-8"
         $env:PYTHONUNBUFFERED = "1"
@@ -858,13 +861,13 @@ function Invoke-PatcherFromEncrypted {
         if ($pyArgs.Count -gt 0) { $runArgs += $pyArgs }
         $runArgs += "-u"
         $runArgs += $patchPy
-        $argLine = (@($runArgs) | ForEach-Object { Format-NativeArg $_ }) -join ' '
 
-        Start-Process -FilePath $pyExe -ArgumentList $argLine -WorkingDirectory $tempRun -NoNewWindow -Wait
+        & $pyExe @runArgs
         $ranSuccessfully = $true
     } catch {
         Write-Host "[!] Ошибка при запуске патчера: $($_.Exception.Message)" -ForegroundColor Red
-        return $false
+        if ($DryRun) { return $false }
+        return
     } finally {
         if ($pushed) {
             try { Pop-Location } catch { }
@@ -904,7 +907,9 @@ function Invoke-PatcherFromEncrypted {
         }
     }
 
-    return $ranSuccessfully
+    if ($DryRun) {
+        return $ranSuccessfully
+    }
 }
 
 function Invoke-OneClickPatcher {
@@ -948,7 +953,7 @@ function Invoke-OneClickPatcher {
             }
         }
 
-        [void](Invoke-PatcherFromEncrypted -EncPath $tempEnc -Password $password)
+        Invoke-PatcherFromEncrypted -EncPath $tempEnc -Password $password
     } finally {
         if (Test-Path -LiteralPath $tempEnc) {
             Remove-Item -LiteralPath $tempEnc -Force -ErrorAction SilentlyContinue
