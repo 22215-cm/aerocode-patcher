@@ -9,8 +9,8 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 # ===================== НАСТРОЙКИ =====================
-$GitHubUser = "ТВОЙ_НИК"
-$GitHubRepo = "НАЗВАНИЕ_РЕПО"
+$GitHubUser = "22215-cm"
+$GitHubRepo = "aerocode-patcher"
 $Branch     = "main"
 $WorkDir    = Join-Path $env:USERPROFILE "AeroCodeLab-Patcher"
 # =====================================================
