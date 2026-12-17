@@ -76,11 +76,15 @@ function Test-IsAdmin {
 function Download-File {
     param(
         [Parameter(Mandatory)][string]$Url,
-        [Parameter(Mandatory)][string]$Destination
+        [Parameter(Mandatory)][string]$Destination,
+        [string]$AcceptHeader = ""
     )
     $wc = New-Object System.Net.WebClient
     try {
         $wc.Headers.Add("User-Agent", "AeroCodeLab-Patcher-Loader/1.2")
+        if (-not [string]::IsNullOrWhiteSpace($AcceptHeader)) {
+            $wc.Headers.Add("Accept", $AcceptHeader)
+        }
         $wc.DownloadFile($Url, $Destination)
     } finally {
         try { $wc.Dispose() } catch { }
@@ -923,14 +927,24 @@ function Invoke-OneClickPatcher {
             return
         }
 
+        $apiUrl = "https://api.github.com/repos/$GitHubUser/$GitHubRepo/contents/app.enc?ref=$Branch"
         $encUrl = "$BaseRawUrl/app.enc?t=$([DateTime]::UtcNow.Ticks)"
         Write-Host "[i] Скачиваю app.enc с GitHub..." -ForegroundColor Cyan
+        $downloaded = $false
         try {
-            Download-File -Url $encUrl -Destination $tempEnc
+            # Сначала через GitHub API (без 5-минутного кэша CDN raw.githubusercontent.com)
+            Download-File -Url $apiUrl -Destination $tempEnc -AcceptHeader "application/vnd.github.raw"
+            $downloaded = $true
         } catch {
-            Write-Host "[!] Не удалось скачать app.enc: $($_.Exception.Message)" -ForegroundColor Red
-            Write-Host "    Проверьте интернет, название репозитория и наличие app.enc в ветке $Branch." -ForegroundColor Gray
-            return
+            # Фоллбэк на raw.githubusercontent.com (если сработал лимит API)
+            try {
+                Download-File -Url $encUrl -Destination $tempEnc
+                $downloaded = $true
+            } catch {
+                Write-Host "[!] Не удалось скачать app.enc: $($_.Exception.Message)" -ForegroundColor Red
+                Write-Host "    Проверьте интернет, название репозитория и наличие app.enc в ветке $Branch." -ForegroundColor Gray
+                return
+            }
         }
 
         [void](Invoke-PatcherFromEncrypted -EncPath $tempEnc -Password $password)
